@@ -2,11 +2,16 @@ import { initializeApp } from "firebase-admin/app";
 import { FieldValue, getFirestore } from "firebase-admin/firestore";
 import { logger } from "firebase-functions";
 import { defineSecret, defineString } from "firebase-functions/params";
+import { setGlobalOptions } from "firebase-functions/v2";
 import { onRequest } from "firebase-functions/v2/https";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import Stripe from "stripe";
 import { PrintifyClient } from "./printify.js";
+import { clientKey, countRequest, type Window } from "./ratelimit.js";
 import { buildPrintifyOrder, CartError, priceCart, toStoreProduct, type CartItem, type PaidSession, type StoreProduct } from "./store.js";
+
+// Spend cap: no function scales past this many instances, whatever the traffic.
+setGlobalOptions({ maxInstances: 10 });
 
 initializeApp();
 const db = getFirestore();
@@ -17,10 +22,33 @@ const printifyToken = defineSecret("PRINTIFY_API_TOKEN");
 const stripeSecretKey = defineSecret("STRIPE_SECRET_KEY");
 const stripeWebhookSecret = defineSecret("STRIPE_WEBHOOK_SECRET");
 const printifyShopId = defineString("PRINTIFY_SHOP_ID");
-// Empty means "the address the customer is shopping on".
+// The site's own address, for Stripe's return links and Printify's product links. Never taken
+// from request headers, so a forged Host header can't redirect customers elsewhere.
 const siteUrl = defineString("SITE_URL", { default: "" });
-// Where published products link to when SITE_URL is empty.
 const DEFAULT_SITE_URL = "https://sirhippo.com";
+const site = () => (siteUrl.value() || DEFAULT_SITE_URL).replace(/\/$/, "");
+
+// Each visitor can start this many checkouts per window; more get HTTP 429.
+const CHECKOUT_LIMIT = 10;
+const CHECKOUT_WINDOW_MS = 10 * 60 * 1000;
+
+/** Counts a checkout attempt for this visitor. Fails closed: if the count can't be kept, it refuses. */
+async function allowCheckout(key: string): Promise<boolean> {
+  const ref = db.collection("rate_limits").doc(`checkout_${key}`);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const current = snap.exists ? (snap.data() as Window) : undefined;
+    const { window, allowed } = countRequest(current, Date.now(), CHECKOUT_LIMIT, CHECKOUT_WINDOW_MS);
+    tx.set(ref, window);
+    return allowed;
+  });
+}
+
+/** Logs an error's type and message only, never request bodies, headers or payloads. */
+function errorSummary(err: unknown): string {
+  if (err instanceof Error) return `${err.name}: ${err.message}`.slice(0, 500);
+  return String(err).slice(0, 500);
+}
 const flatShippingCents = defineString("FLAT_SHIPPING_CENTS", { default: "599" });
 const shipCountries = defineString("SHIP_COUNTRIES", { default: "US" });
 const autoSendToProduction = defineString("AUTO_SEND_TO_PRODUCTION", { default: "false" });
@@ -52,7 +80,7 @@ export const products = onRequest({ secrets: [printifyToken] }, async (req, res)
     res.set("Cache-Control", "public, max-age=60, s-maxage=300");
     res.json({ products: list });
   } catch (err) {
-    logger.error("Loading products from Printify failed", err);
+    logger.error("Loading products from Printify failed", errorSummary(err));
     res.status(502).json({ error: "The shop couldn't load products right now. Try again in a minute." });
   }
 });
@@ -61,6 +89,17 @@ export const products = onRequest({ secrets: [printifyToken] }, async (req, res)
 export const checkout = onRequest({ secrets: [printifyToken, stripeSecretKey] }, async (req, res) => {
   if (req.method !== "POST") {
     res.status(405).json({ error: "Use POST." });
+    return;
+  }
+  try {
+    if (!(await allowCheckout(clientKey(req.get("x-forwarded-for"), req.ip)))) {
+      logger.warn("Checkout rate limit reached");
+      res.status(429).json({ error: "Too many checkout attempts. Wait a few minutes and try again." });
+      return;
+    }
+  } catch (err) {
+    logger.error("Checkout rate limit check failed", errorSummary(err));
+    res.status(503).json({ error: "Checkout isn't available right now. Try again in a minute." });
     return;
   }
   let lines;
@@ -72,12 +111,12 @@ export const checkout = onRequest({ secrets: [printifyToken, stripeSecretKey] },
       res.status(400).json({ error: err.message });
       return;
     }
-    logger.error("Pricing the cart failed", err);
+    logger.error("Pricing the cart failed", errorSummary(err));
     res.status(502).json({ error: "Checkout isn't available right now. Try again in a minute." });
     return;
   }
 
-  const base = (siteUrl.value() || `https://${req.get("x-forwarded-host") ?? req.get("host")}`).replace(/\/$/, "");
+  const base = site();
   try {
     const session = await stripe().checkout.sessions.create({
       mode: "payment",
@@ -122,7 +161,7 @@ export const checkout = onRequest({ secrets: [printifyToken, stripeSecretKey] },
     });
     res.json({ url: session.url });
   } catch (err) {
-    logger.error("Creating the Stripe checkout failed", err);
+    logger.error("Creating the Stripe checkout failed", errorSummary(err));
     res.status(502).json({ error: "Checkout isn't available right now. Try again in a minute." });
   }
 });
@@ -135,13 +174,13 @@ export const checkout = onRequest({ secrets: [printifyToken, stripeSecretKey] },
 export const confirmPublishing = onSchedule({ schedule: "every 5 minutes", secrets: [printifyToken] }, async () => {
   const client = printify();
   const waiting = (await client.listProducts()).filter((p) => p.is_locked);
-  const base = (siteUrl.value() || DEFAULT_SITE_URL).replace(/\/$/, "");
+  const base = site();
   for (const p of waiting) {
     try {
       await client.publishingSucceeded(p.id, { id: p.id, handle: `${base}/products/${p.id}` });
       logger.info(`Published "${p.title}" (${p.id}) to the site`);
     } catch (err) {
-      logger.error(`Couldn't confirm publishing for "${p.title}" (${p.id})`, err);
+      logger.error(`Couldn't confirm publishing for "${p.title}" (${p.id})`, errorSummary(err));
     }
   }
   if (waiting.length > 0) {
@@ -158,7 +197,8 @@ export const stripeWebhook = onRequest(
     try {
       event = stripe().webhooks.constructEvent(req.rawBody, req.get("stripe-signature") ?? "", stripeWebhookSecret.value().trim());
     } catch (err) {
-      logger.warn("Rejected a webhook with a bad signature", err);
+      // Only the reason: the rejected request's body is untrusted and stays out of the logs.
+      logger.warn("Rejected a webhook with a bad signature", errorSummary(err));
       res.status(400).send("Bad signature");
       return;
     }
@@ -178,7 +218,7 @@ export const stripeWebhook = onRequest(
       await fulfill(sessionId);
       res.json({ received: true });
     } catch (err) {
-      logger.error(`Placing the Printify order for ${sessionId} failed`, err);
+      logger.error(`Placing the Printify order for ${sessionId} failed`, errorSummary(err));
       // A non-2xx answer makes Stripe retry the delivery later.
       res.status(500).send("Fulfillment failed");
     }
@@ -208,7 +248,7 @@ async function fulfill(sessionId: string): Promise<void> {
     const order = buildPrintifyOrder(paidSession(session), items);
     ({ id: printifyOrderId } = await printify().createOrder(order));
   } catch (err) {
-    await ref.update({ status: "failed", error: String(err) });
+    await ref.update({ status: "failed", error: errorSummary(err) });
     throw err;
   }
   await ref.update({ status: "submitted", printify_order_id: printifyOrderId, submitted_at: FieldValue.serverTimestamp() });
@@ -221,7 +261,7 @@ async function fulfill(sessionId: string): Promise<void> {
       await printify().sendToProduction(printifyOrderId);
       await ref.update({ status: "in_production" });
     } catch (err) {
-      logger.error(`Printify order ${printifyOrderId} was placed but not sent to production`, err);
+      logger.error(`Printify order ${printifyOrderId} was placed but not sent to production`, errorSummary(err));
     }
   }
 }

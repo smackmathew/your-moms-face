@@ -130,6 +130,9 @@ export const MAX_LINES = 30;
 
 export class CartError extends Error {}
 
+// Printify product IDs are short hex strings; anything else is rejected before any lookup.
+const PRODUCT_ID = /^[A-Za-z0-9]{1,64}$/;
+
 /**
  * Checks a cart the browser sent against the live catalog and prices it from the catalog,
  * so the price a customer pays never comes from the browser.
@@ -140,8 +143,17 @@ export function priceCart(input: unknown, products: Map<string, StoreProduct>): 
 
   const merged = new Map<string, CartItem>();
   for (const raw of input) {
-    const { productId, variantId, quantity } = (raw ?? {}) as Record<string, unknown>;
-    if (typeof productId !== "string" || !Number.isInteger(variantId) || !Number.isInteger(quantity)) {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      throw new CartError("Something in your cart isn't readable. Remove it and add it again.");
+    }
+    const { productId, variantId, quantity } = raw as Record<string, unknown>;
+    if (
+      typeof productId !== "string" ||
+      !PRODUCT_ID.test(productId) ||
+      !Number.isSafeInteger(variantId) ||
+      (variantId as number) <= 0 ||
+      !Number.isSafeInteger(quantity)
+    ) {
       throw new CartError("Something in your cart isn't readable. Remove it and add it again.");
     }
     const key = `${productId}:${variantId}`;

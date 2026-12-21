@@ -103,6 +103,27 @@ as unpublished if nothing confirms within an hour. The `confirmPublishing` funct
 5 minutes and confirms each product waiting to publish, so a product shows on the site within about
 10 minutes of clicking Publish. To take one off the site, delete it from the Printify store.
 
+## Security
+
+The store follows the Universal AI Security & Reliability Policy (v2) in
+`smackmathew/ai-security-policy`.
+
+- **Secrets** (Printify token, Stripe keys) live only in Firebase Secret Manager; `functions/.env`
+  holds non-secret settings. Nothing secret is in the code, the browser bundle or git history.
+- **Database:** `firestore.rules` denies all browser access; only the Cloud Functions read and
+  write. They keep `checkouts` (carts waiting for payment, no personal data) and `rate_limits`.
+- **Payments:** prices come from Printify on the server, never from the browser. Orders are placed
+  only from Stripe webhooks whose signature checks out, and once per checkout.
+- **Rate limit:** each visitor can start 10 checkouts per 10 minutes (HTTP 429 after that),
+  counted by a hash of their IP address. If the count can't be kept, checkout refuses.
+- **Spend cap:** no function scales past 10 instances.
+- **Headers:** `firebase.json` sets a Content Security Policy, `nosniff`, `X-Frame-Options`,
+  a referrer policy and a permissions policy; Firebase adds HSTS. A new third-party image, font
+  or script host must be added to the Content Security Policy before the site can use it.
+- **Logs** record error types and messages only, never request bodies or payloads.
+- **Dependencies:** run `npm audit` in `functions/` and `frontend/`; both report 0 vulnerabilities
+  as of the last check.
+
 ## Settings (`functions/.env`)
 
 | Setting | What it does |

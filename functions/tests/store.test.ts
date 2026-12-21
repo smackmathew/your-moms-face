@@ -106,6 +106,12 @@ describe("priceCart", () => {
     expect(() => priceCart([{ productId: "p1", variantId: 2, quantity: 1 }], catalog)).toThrow(/out of stock/);
     expect(() => priceCart([{ productId: "p1", variantId: 1, quantity: 21 }], catalog)).toThrow(/1 to 20/);
     expect(() => priceCart([{ productId: "p1", variantId: 1, quantity: 1.5 }], catalog)).toThrow(CartError);
+    expect(() => priceCart(["p1"], catalog)).toThrow(CartError);
+    expect(() => priceCart([null], catalog)).toThrow(CartError);
+    expect(() => priceCart([{ productId: "../p1", variantId: 1, quantity: 1 }], catalog)).toThrow(CartError);
+    expect(() => priceCart([{ productId: "p1", variantId: -1, quantity: 1 }], catalog)).toThrow(CartError);
+    expect(() => priceCart([{ productId: "p1", variantId: 1, quantity: 1e20 }], catalog)).toThrow(CartError);
+    expect(() => priceCart("not a list", catalog)).toThrow(CartError);
   });
 });
 
